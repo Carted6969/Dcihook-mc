@@ -38,6 +38,9 @@ import org.slf4j.LoggerFactory;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.WebSocket;
@@ -58,6 +61,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 public class DchookClientMod implements ClientModInitializer {
     private static final Logger LOGGER = LoggerFactory.getLogger("dchook");
@@ -198,6 +203,12 @@ public class DchookClientMod implements ClientModInitializer {
     private static final AtomicInteger recPendingUploads = new AtomicInteger(0);
     private static final AtomicBoolean recEndSent = new AtomicBoolean(false);
     private static volatile boolean recCaptureDone = false;
+
+    // MC 26.3 compatible screenshot / main render target lookup (cached once)
+    private static volatile Method cachedTakeScreenshotMethod = null;
+    private static volatile int cachedTakeScreenshotMode = 0; // 1=(Consumer), 2=(Target,Consumer), 3=(Target,int,Consumer)
+    private static volatile Supplier<Object> cachedTargetSupplier = null;
+    private static volatile boolean screenshotLookupFailed = false;
 
     @Override
     public void onInitializeClient() {
@@ -400,9 +411,277 @@ public class DchookClientMod implements ClientModInitializer {
         });
     }
 
+    private static boolean takeScreenshotCompat(Minecraft mc, Consumer<NativeImage> callback) {
+        if (cachedTakeScreenshotMethod == null && !screenshotLookupFailed) {
+            resolveScreenshotApi(mc);
+        }
+        Method m = cachedTakeScreenshotMethod;
+        if (m == null) {
+            LOGGER.error("[DCHook] Could not locate Screenshot.takeScreenshot on this Minecraft version.");
+            return false;
+        }
+        try {
+            if (cachedTakeScreenshotMode == 1) {
+                m.invoke(null, callback);
+                return true;
+            }
+            Object target = cachedTargetSupplier != null ? cachedTargetSupplier.get() : null;
+            if (target == null) {
+                LOGGER.warn("[DCHook] Main render target was null; skipping frame.");
+                return false;
+            }
+            if (cachedTakeScreenshotMode == 2) {
+                m.invoke(null, target, callback);
+                return true;
+            }
+            if (cachedTakeScreenshotMode == 3) {
+                m.invoke(null, target, 1, callback);
+                return true;
+            }
+            return false;
+        } catch (Exception e) {
+            LOGGER.warn("[DCHook] Screenshot invoke failed: {}", e.getMessage());
+            return false;
+        }
+    }
+
+    private static synchronized void resolveScreenshotApi(Minecraft mc) {
+        if (cachedTakeScreenshotMethod != null) return;
+
+        Method m1 = null;
+        Method m2 = null;
+        Method m3 = null;
+
+        for (Method m : Screenshot.class.getMethods()) {
+            if (!Modifier.isStatic(m.getModifiers())) continue;
+            if (!"takeScreenshot".equals(m.getName())) continue;
+            Class<?>[] params = m.getParameterTypes();
+            if (params.length == 1 && params[0] == Consumer.class) {
+                m1 = m;
+            } else if (params.length == 2 && params[1] == Consumer.class) {
+                m2 = m;
+            } else if (params.length == 3 && params[1] == int.class && params[2] == Consumer.class) {
+                m3 = m;
+            }
+        }
+
+        if (m1 != null) {
+            cachedTakeScreenshotMethod = m1;
+            cachedTakeScreenshotMode = 1;
+            LOGGER.info("[DCHook] Using Screenshot.takeScreenshot(Consumer)");
+            return;
+        }
+
+        Method chosen = m2 != null ? m2 : m3;
+        int mode = m2 != null ? 2 : 3;
+        if (chosen == null) {
+            screenshotLookupFailed = true;
+            LOGGER.error("[DCHook] No compatible Screenshot.takeScreenshot overload found.");
+            return;
+        }
+
+        Class<?> targetType = chosen.getParameterTypes()[0];
+        Supplier<Object> supplier = findTargetSupplier(mc, targetType);
+        if (supplier == null) {
+            // If takeScreenshot expects a GpuTexture / GpuTextureView, resolve via RenderTarget first
+            try {
+                Class<?> rtClass = Class.forName("com.mojang.blaze3d.pipeline.RenderTarget");
+                if (rtClass != targetType) {
+                    Supplier<Object> rtSupplier = findDirectSupplier(mc, rtClass);
+                    if (rtSupplier != null) {
+                        Object sampleRt = rtSupplier.get();
+                        if (sampleRt != null) {
+                            Method bestGetter = null;
+                            int bestScore = Integer.MIN_VALUE;
+                            for (Method gm : sampleRt.getClass().getMethods()) {
+                                if (gm.getParameterCount() != 0 || Modifier.isStatic(gm.getModifiers())) continue;
+                                if (!targetType.isAssignableFrom(gm.getReturnType())) continue;
+                                String n = gm.getName().toLowerCase();
+                                int sc = n.contains("color") ? 50 : (n.contains("depth") ? -50 : 10);
+                                if (sc > bestScore) {
+                                    bestScore = sc;
+                                    bestGetter = gm;
+                                }
+                            }
+                            if (bestGetter != null) {
+                                final Method getter = bestGetter;
+                                supplier = () -> {
+                                    try {
+                                        Object rt = rtSupplier.get();
+                                        return rt != null ? getter.invoke(rt) : null;
+                                    } catch (Exception e) {
+                                        return null;
+                                    }
+                                };
+                            }
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+
+        if (supplier == null) {
+            screenshotLookupFailed = true;
+            LOGGER.error("[DCHook] Found Screenshot.takeScreenshot({}) but could not locate target supplier.", targetType.getName());
+            return;
+        }
+
+        cachedTargetSupplier = supplier;
+        cachedTakeScreenshotMethod = chosen;
+        cachedTakeScreenshotMode = mode;
+        LOGGER.info("[DCHook] Resolved Screenshot.takeScreenshot({}) cleanly.", targetType.getSimpleName());
+    }
+
+    private static Supplier<Object> findTargetSupplier(Minecraft mc, Class<?> targetType) {
+        return findDirectSupplier(mc, targetType);
+    }
+
+    private static Supplier<Object> findDirectSupplier(Minecraft mc, Class<?> targetType) {
+        final Supplier<Object>[] best = new Supplier[1];
+        final int[] bestScore = new int[] { Integer.MIN_VALUE };
+
+        scanObjectForTarget(mc, targetType, 30, best, bestScore);
+
+        try {
+            Class<?> rsClass = Class.forName("com.mojang.blaze3d.systems.RenderSystem");
+            scanStaticForTarget(rsClass, targetType, 25, best, bestScore);
+        } catch (Exception ignored) {}
+
+        // 1 level deep into Minecraft sub-objects (gameRenderer, window, levelRenderer, etc.)
+        for (Class<?> c = mc.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            for (Field f : c.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) continue;
+                try {
+                    f.setAccessible(true);
+                    Object sub = f.get(mc);
+                    if (sub == null) continue;
+                    String pkg = sub.getClass().getName();
+                    if (!pkg.startsWith("net.minecraft.") && !pkg.startsWith("com.mojang.")) continue;
+                    String fn = f.getName().toLowerCase();
+                    int bonus = (fn.contains("render") || fn.contains("window") || fn.contains("main") || fn.contains("gpu")) ? 20 : 5;
+                    scanObjectForTarget(sub, targetType, bonus, best, bestScore);
+                } catch (Exception ignored) {}
+            }
+        }
+
+        return best[0];
+    }
+
+    private static int scoreTargetCandidate(String name, Object sampleVal, int baseBonus) {
+        int score = baseBonus;
+        String simple = sampleVal.getClass().getSimpleName().toLowerCase();
+        String lower = name.toLowerCase();
+        if ("maintarget".equals(simple)) score += 120;
+        else if (simple.contains("main")) score += 60;
+        if (lower.contains("main")) score += 60;
+        if (lower.contains("color") || lower.contains("screen") || lower.contains("window") || lower.contains("backbuffer")) {
+            score += 20;
+        }
+        if (lower.contains("outline") || lower.contains("entity") || lower.contains("weather")
+            || lower.contains("cloud") || lower.contains("item") || lower.contains("particle")
+            || lower.contains("translucent") || lower.contains("depth") || lower.contains("shadow")) {
+            score -= 80;
+        }
+        return score;
+    }
+
+    private static void scanObjectForTarget(Object holder, Class<?> targetType, int baseBonus,
+                                            Supplier<Object>[] best, int[] bestScore) {
+        if (holder == null) return;
+        for (Method m : holder.getClass().getMethods()) {
+            if (m.getParameterCount() != 0 || Modifier.isStatic(m.getModifiers())) continue;
+            if (!targetType.isAssignableFrom(m.getReturnType())) continue;
+            try {
+                Object val = m.invoke(holder);
+                if (val == null || !targetType.isInstance(val)) continue;
+                int score = scoreTargetCandidate(m.getName(), val, baseBonus + 5);
+                if (score > bestScore[0]) {
+                    bestScore[0] = score;
+                    final Method chosen = m;
+                    best[0] = () -> {
+                        try {
+                            return chosen.invoke(holder);
+                        } catch (Exception e) {
+                            return null;
+                        }
+                    };
+                }
+            } catch (Exception ignored) {}
+        }
+
+        for (Class<?> c = holder.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            for (Field f : c.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) continue;
+                if (!targetType.isAssignableFrom(f.getType())) continue;
+                try {
+                    f.setAccessible(true);
+                    Object val = f.get(holder);
+                    if (val == null || !targetType.isInstance(val)) continue;
+                    int score = scoreTargetCandidate(f.getName(), val, baseBonus);
+                    if (score > bestScore[0]) {
+                        bestScore[0] = score;
+                        final Field chosen = f;
+                        best[0] = () -> {
+                            try {
+                                return chosen.get(holder);
+                            } catch (Exception e) {
+                                return null;
+                            }
+                        };
+                    }
+                } catch (Exception ignored) {}
+            }
+        }
+    }
+
+    private static void scanStaticForTarget(Class<?> holderClass, Class<?> targetType, int baseBonus,
+                                            Supplier<Object>[] best, int[] bestScore) {
+        for (Method m : holderClass.getMethods()) {
+            if (m.getParameterCount() != 0 || !Modifier.isStatic(m.getModifiers())) continue;
+            if (!targetType.isAssignableFrom(m.getReturnType())) continue;
+            try {
+                Object val = m.invoke(null);
+                if (val == null || !targetType.isInstance(val)) continue;
+                int score = scoreTargetCandidate(m.getName(), val, baseBonus + 5);
+                if (score > bestScore[0]) {
+                    bestScore[0] = score;
+                    final Method chosen = m;
+                    best[0] = () -> {
+                        try {
+                            return chosen.invoke(null);
+                        } catch (Exception e) {
+                            return null;
+                        }
+                    };
+                }
+            } catch (Exception ignored) {}
+        }
+        for (Field f : holderClass.getDeclaredFields()) {
+            if (!Modifier.isStatic(f.getModifiers())) continue;
+            if (!targetType.isAssignableFrom(f.getType())) continue;
+            try {
+                f.setAccessible(true);
+                Object val = f.get(null);
+                if (val == null || !targetType.isInstance(val)) continue;
+                int score = scoreTargetCandidate(f.getName(), val, baseBonus);
+                if (score > bestScore[0]) {
+                    bestScore[0] = score;
+                    final Field chosen = f;
+                    best[0] = () -> {
+                        try {
+                            return chosen.get(null);
+                        } catch (Exception e) {
+                            return null;
+                        }
+                    };
+                }
+            } catch (Exception ignored) {}
+        }
+    }
+
     private static void captureAndSend(String caption) {
         Minecraft mc = Minecraft.getInstance();
-        mc.execute(() -> Screenshot.takeScreenshot(mc.getMainRenderTarget(), image -> {
+        mc.execute(() -> takeScreenshotCompat(mc, image -> {
             ENCODE_EXEC.execute(() -> {
                 try (NativeImage img = image) {
                     Path tmp = Files.createTempFile("dchook-cap-", ".png");
@@ -497,7 +776,7 @@ public class DchookClientMod implements ClientModInitializer {
         recInFlightGpu.incrementAndGet();
         recPendingUploads.incrementAndGet();
 
-        Screenshot.takeScreenshot(mc.getMainRenderTarget(), image -> {
+        boolean dispatched = takeScreenshotCompat(mc, image -> {
             recInFlightGpu.decrementAndGet();
             ENCODE_EXEC.execute(() -> {
                 try (NativeImage img = image) {
@@ -514,6 +793,12 @@ public class DchookClientMod implements ClientModInitializer {
                 }
             });
         });
+        if (!dispatched) {
+            recInFlightGpu.decrementAndGet();
+            if (recPendingUploads.decrementAndGet() == 0 && recCaptureDone) {
+                sendVideoEndOnce(curJob);
+            }
+        }
 
         if (recFrameIndex >= recMaxFrames) {
             finishCapturePhase();
@@ -606,8 +891,8 @@ public class DchookClientMod implements ClientModInitializer {
                 chunk.get(arr);
                 baos.write(arr, 0, size);
             })) {
-                boolean ok = STBImageWrite.stbi_write_jpg_to_func(cb, 0L, outW, outH, 3, rgbBuf, quality);
-                return ok ? baos.toByteArray() : null;
+                int ok = STBImageWrite.stbi_write_jpg_to_func(cb, 0L, outW, outH, 3, rgbBuf, quality);
+                return ok != 0 ? baos.toByteArray() : null;
             }
         } finally {
             MemoryUtil.memFree(rgbBuf);
