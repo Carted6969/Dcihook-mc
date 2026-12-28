@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "dchook",
+  "version": "${version}",
+  "name": "DCHook",
+  "description": "High-quality 720p Minecraft 26.3 and Discord chat, photo, and video bridge.",
+  "authors": [
+    "Carted"
+  ],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "com.carted.dchook.DchookClientMod"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.19.5",
+    "minecraft": "~26.3",
+    "java": ">=25",
+    "fabric-api": "*"
+  }
+}
