@@ -3,7 +3,7 @@
   "id": "dchook",
   "version": "${version}",
   "name": "DCHook",
-  "description": "High-quality 720p Minecraft 26.3 and Discord chat, photo, and video bridge.",
+  "description": "High-quality 720p Minecraft 26.1.2 and Discord chat, photo, and video bridge.",
   "authors": [
     "Carted"
   ],
@@ -15,8 +15,8 @@
     ]
   },
   "depends": {
-    "fabricloader": ">=0.19.5",
-    "minecraft": "~26.3",
+    "fabricloader": ">=0.16.0",
+    "minecraft": "~26.1",
     "java": ">=25",
     "fabric-api": "*"
   }
